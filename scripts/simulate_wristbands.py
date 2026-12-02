@@ -55,11 +55,17 @@ if __name__ == "__main__":
 
     try:
         for cycle in range(1, 4):
+            enviadas = 0
             for pid in patient_ids:
                 data = generate_reading(pid)
                 topic = f"clinsense/telemetry/{pid}"
-                client.publish(topic, json.dumps(data), qos=1)
-            print(f"[MQTTS - B.b] Ciclo {cycle}/3 publicado via TLS (40 leituras enviadas).")
+                info = client.publish(topic, json.dumps(data), qos=1)
+                info.wait_for_publish(timeout=5)
+                if info.rc == mqtt.MQTT_ERR_SUCCESS and info.is_published():
+                    enviadas += 1
+                else:
+                    print(f"[ERRO] Falha ao confirmar paciente {pid} (rc={info.rc})")
+            print(f"[MQTTS - B.b] Ciclo {cycle}/3 publicado via TLS ({enviadas} leituras confirmadas)")
             time.sleep(2)
     finally:
         client.loop_stop()

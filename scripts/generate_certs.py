@@ -1,4 +1,6 @@
 import ipaddress
+import os
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from cryptography import x509
 from cryptography.x509.oid import NameOID
@@ -6,6 +8,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 def generate_mqtt_tls_certs():
+    Path("certs").mkdir(exist_ok=True)
     now = datetime.now(timezone.utc)
 
     # 1. Gerar Chave Privada e Certificado da CA (Autoridade Certificadora ClinSense)
@@ -53,11 +56,11 @@ def generate_mqtt_tls_certs():
         .sign(ca_key, hashes.SHA256())
     )
 
-    # 3. Gerar 1 Certificado Compartilhado para as 40 Pulseiras ESP32-S3
+    # 3. Gerar 1 Certificado Compartilhado para as 10 Pulseiras ESP32-S3
     shared_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     shared_subject = x509.Name([
         x509.NameAttribute(NameOID.ORGANIZATION_NAME, "ClinSense Fisio Center"),
-        x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, "Wearables-Fleet-40"),
+        x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, "Wearables-Fleet"),
         x509.NameAttribute(NameOID.COMMON_NAME, "clinsense-esp32-shared-cert"),
     ])
     shared_cert = (
@@ -93,7 +96,7 @@ def generate_mqtt_tls_certs():
     }
 
     for path, content in files.items():
-        with open(path, "wb") as f:
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
             f.write(content)
         print(f"[TLS] Gerado: {path}")
 

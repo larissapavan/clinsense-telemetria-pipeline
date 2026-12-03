@@ -4,7 +4,7 @@ import time
 from decimal import Decimal
 import boto3
 
-ENDPOINT_URL = f"http://{os.environ.get('LOCALSTACK_HOSTNAME', 'localhost')}:4566"
+ENDPOINT_URL = os.environ.get("AWS_ENDPOINT_URL") or f"http://{os.environ.get('LOCALSTACK_HOSTNAME', 'localhost')}:4566"
 REGION = "us-east-1"
 
 dynamodb = boto3.resource("dynamodb", endpoint_url=ENDPOINT_URL, region_name=REGION)
@@ -13,6 +13,9 @@ sns = boto3.client("sns", endpoint_url=ENDPOINT_URL, region_name=REGION)
 table_quente = dynamodb.Table("clinsense_quente")
 table_alertas = dynamodb.Table("clinsense_alertas")
 SNS_TOPIC_ARN = os.environ.get("SNS_TOPIC_ARN", "arn:aws:sns:us-east-1:000000000000:clinsense-alertas")
+
+BPM_HIGH_THRESHOLD = int(os.environ.get("BPM_HIGH_THRESHOLD", "120"))
+
 
 def handler(event, context):
     payload = event if isinstance(event, dict) else json.loads(event)
@@ -23,21 +26,21 @@ def handler(event, context):
     item_quente["ttl"] = now_epoch + 86400
     table_quente.put_item(Item=item_quente)
 
-    hr = int(payload["heart_rate"])
-    spo2 = float(payload["spo2"])
+    bpm = item_quente["bpm"]
+    spo2 = item_quente["spo2"]
     pid = payload["patient_id"]
 
     # 2. Detector clínico: BPM > 120 ou < 50, ou SpO2 < 92
     reasons = []
-    if hr > 120:
-        reasons.append(f"Taquicardia (BPM={hr} > 120)")
-    elif hr < 50:
-        reasons.append(f"Bradicardia (BPM={hr} < 50)")
-    if spo2 < 92.0:
+    if bpm > BPM_HIGH_THRESHOLD:
+        reasons.append(f"Taquicardia (BPM={bpm} > {BPM_HIGH_THRESHOLD})")
+    if bpm < 50:
+        reasons.append(f"Bradicardia (BPM={bpm} < 50)")
+    if spo2 < 92:
         reasons.append(f"Hipoxemia (SpO2={spo2}% < 92%)")
 
     if reasons:
-        alert_msg = f"ALERTA CLÍNICO [{pid}] @ {payload['timestamp']}: " + " | ".join(reasons)
+        alert_msg = f"ALERTA CLÍNICO [{pid}] @ {payload['ts']}: " + " | ".join(reasons)
 
         # Publica no SNS clinsense-alertas
         sns.publish(
@@ -49,9 +52,9 @@ def handler(event, context):
         # Grava no DynamoDB clinsense_alertas com TTL = 30 dias (2592000s)
         alert_item = {
             "patient_id": pid,
-            "timestamp": payload["timestamp"],
-            "heart_rate": hr,
-            "spo2": Decimal(str(spo2)),
+            "ts": payload["ts"],
+            "bpm": bpm,
+            "spo2": spo2,
             "reasons": reasons,
             "ttl": now_epoch + (30 * 86400),
         }

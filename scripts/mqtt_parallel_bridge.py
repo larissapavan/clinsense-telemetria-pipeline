@@ -2,6 +2,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 import boto3
 import paho.mqtt.client as mqtt
+from up_pipeline import mqtt_credentials
 
 ENDPOINT_URL = "http://127.0.0.1:4566"
 REGION = "us-east-1"
@@ -9,7 +10,8 @@ CREDS = {"aws_access_key_id": "test", "aws_secret_access_key": "test"}
 
 firehose = boto3.client("firehose", endpoint_url=ENDPOINT_URL, region_name=REGION, **CREDS)
 awslambda = boto3.client("lambda", endpoint_url=ENDPOINT_URL, region_name=REGION, **CREDS)
-executor = ThreadPoolExecutor(max_workers=16)
+cold_executor = ThreadPoolExecutor(max_workers=8)
+hot_executor = ThreadPoolExecutor(max_workers=1)
 
 def pipeline_1_cold_firehose(raw_json_str: str):
     try:
@@ -37,21 +39,27 @@ def pipeline_2_hot_lambda(raw_json_str: str):
         print(f"[ERRO INVOKE LAMBDA] {e}")
 
 def on_connect(client, userdata, flags, rc, properties=None):
-    print(f"[BRIDGE B.c] Conectada ao Mosquitto (rc={rc}). Inscrevendo em clinsense/telemetry/#...")
-    client.subscribe("clinsense/telemetry/#", qos=1)
+    if rc.is_failure:
+        print(f"[BRIDGE] Conexão MQTT recusada: {rc}")
+        return
+    print(f"[BRIDGE B.c] Conectada ao Mosquitto (rc={rc}). Inscrevendo em clinsense/pacientes/+/telemetria...")
+    client.subscribe("clinsense/pacientes/+/telemetria", qos=1)
 
 def on_message(client, userdata, msg):
     raw_json_str = msg.payload.decode("utf-8")
-    executor.submit(pipeline_1_cold_firehose, raw_json_str)
-    executor.submit(pipeline_2_hot_lambda, raw_json_str)
+    cold_executor.submit(pipeline_1_cold_firehose, raw_json_str)
+    hot_executor.submit(pipeline_2_hot_lambda, raw_json_str)
 
 if __name__ == "__main__":
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="clinsense-bc-parallel-bridge")
+    client.username_pw_set(*mqtt_credentials())
     client.on_connect = on_connect
     client.on_message = on_message
     client.connect("127.0.0.1", 1883, 60)
     try:
         client.loop_forever()
     except KeyboardInterrupt:
-        executor.shutdown(wait=True)
+        client.disconnect()
+        cold_executor.shutdown(wait=True)
+        hot_executor.shutdown(wait=True)
         print("\n[BRIDGE B.c] Encerrada.")

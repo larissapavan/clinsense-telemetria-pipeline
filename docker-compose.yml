@@ -3,13 +3,27 @@ services:
     image: eclipse-mosquitto:2.0
     container_name: clinsense-mosquitto
     ports:
-      - "1883:1883"
-      - "8883:8883"
+      - "127.0.0.1:1883:1883"
+      - "127.0.0.1:8883:8883"
+    environment:
+      MQTT_USERNAME: ${MQTT_USERNAME:-}
+      MQTT_PASSWORD: ${MQTT_PASSWORD:-}
     volumes:
-      - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf
-      - ./certs:/mosquitto/certs
+      - ./mosquitto/mosquitto.conf:/run/clinsense-mosquitto.conf:ro
+      - ./certs:/run/clinsense-certs:ro
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        test -n "$$MQTT_USERNAME" && test -n "$$MQTT_PASSWORD" || exit 1
+        umask 077
+        mkdir -p /tmp/clinsense
+        cp /run/clinsense-certs/ca.crt /run/clinsense-certs/broker.crt /run/clinsense-certs/broker.key /tmp/clinsense/
+        mosquitto_passwd -b -c /tmp/clinsense/passwords "$$MQTT_USERNAME" "$$MQTT_PASSWORD"
+        chown -R mosquitto:mosquitto /tmp/clinsense
+        exec mosquitto -c /run/clinsense-mosquitto.conf
     healthcheck:
-      test: ["CMD-SHELL", "mosquitto_pub -h localhost -p 1883 -t healthcheck -m ok || exit 1"]
+      test: ["CMD-SHELL", "mosquitto_pub -h 127.0.0.1 -p 1883 -u \"$$MQTT_USERNAME\" -P \"$$MQTT_PASSWORD\" -t healthcheck -m ok"]
       interval: 5s
       timeout: 3s
       retries: 3
@@ -19,7 +33,7 @@ services:
     image: localstack/localstack:3.8
     container_name: clinsense-localstack
     ports:
-      - "4566:4566"
+      - "127.0.0.1:4566:4566"
     environment:
       - SERVICES=s3,dynamodb,lambda,firehose,iam,sns,sqs,logs
       - DEBUG=0

@@ -1,78 +1,101 @@
-import os
+import argparse
 import json
 import tempfile
-from datetime import datetime, timezone
+from pathlib import Path
+
 import boto3
 import duckdb
+from boto3.dynamodb.conditions import Key
 
 ENDPOINT_URL = "http://127.0.0.1:4566"
 REGION = "us-east-1"
 CREDS = {"aws_access_key_id": "test", "aws_secret_access_key": "test"}
+BUCKET = "clinsense-raw-lake"
 
 s3 = boto3.client("s3", endpoint_url=ENDPOINT_URL, region_name=REGION, **CREDS)
 dynamodb = boto3.resource("dynamodb", endpoint_url=ENDPOINT_URL, region_name=REGION, **CREDS)
 sqs = boto3.client("sqs", endpoint_url=ENDPOINT_URL, region_name=REGION, **CREDS)
 
-def normalize_s3_key_for_windows(key: str) -> str:
-    now = datetime.now(timezone.utc)
-    return (
-        key.replace("!{timestamp:yyyy}", f"{now.year:04d}")
-        .replace("!{timestamp:MM}", f"{now.month:02d}")
-        .replace("!{timestamp:dd}", f"{now.day:02d}")
-        .replace("!{timestamp:HH}", f"{now.hour:02d}")
-        .replace(":", "_")
-    )
 
-def run_audit():
-    resp = s3.list_objects_v2(Bucket="clinsense-raw-lake", Prefix="telemetry/")
-    objects = resp.get("Contents", [])
-    print(f"[S3 -> DuckDB] {len(objects)} objetos JSON crus encontrados no Firehose S3.")
+def audit_s3():
+    pages = s3.get_paginator("list_objects_v2").paginate(Bucket=BUCKET, Prefix="telemetry/")
+    objects = [obj for page in pages for obj in page.get("Contents", []) if obj["Size"]]
+    print(f"[S3] {len(objects)} objetos JSON crus")
+    if not objects:
+        raise SystemExit("Nenhum objeto de telemetria. Aguarde a entrega do Firehose e repita.")
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        for obj in objects:
-            safe_key = normalize_s3_key_for_windows(obj["Key"])
-            local_path = os.path.join(tmpdir, safe_key.replace("/", os.sep))
-            os.makedirs(os.path.dirname(local_path), exist_ok=True)
-            s3.download_file("clinsense-raw-lake", obj["Key"], local_path)
+    with tempfile.TemporaryDirectory() as tmpdir, duckdb.connect() as connection:
+        paths = []
+        for index, obj in enumerate(objects):
+            key = obj["Key"]
+            # O LocalStack acrescenta YYYY/MM/DD/HH ao prefixo do Firehose.
+            parts = key.split("/")[-5:-1]
+            partitions = [f"{name}={int(value)}" for name, value in zip(
+                ("year", "month", "day", "hour"), parts, strict=True
+            )]
+            path = Path(tmpdir, *partitions, f"{index}.json")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            s3.download_file(BUCKET, key, str(path))
+            paths.append(path.as_posix())
 
-        glob_pattern = os.path.join(tmpdir, "telemetry", "**", "*").replace("\\", "/")
-        con = duckdb.connect(":memory:")
-        print("\n=== 1. DUCKDB ANALYTICS SOBRE JSON CRU (read_json_auto + HIVE PARTITIONS) ===")
-        df_bi = con.execute(f"""
-            SELECT
-                CAST(year AS INTEGER) AS year,
-                CAST(month AS INTEGER) AS month,
-                CAST(day AS INTEGER) AS day,
-                CAST(hour AS INTEGER) AS hour,
-                COUNT(*) AS total_leituras,
-                ROUND(AVG(heart_rate), 1) AS bpm_medio,
-                ROUND(AVG(spo2), 1) AS spo2_medio,
-                SUM(CASE WHEN heart_rate > 120 OR heart_rate < 50 OR spo2 < 92 THEN 1 ELSE 0 END) AS criticos
-            FROM read_json_auto('{glob_pattern}', hive_partitioning=true)
-            GROUP BY year, month, day, hour
-        """).df()
-        print(df_bi.to_string(index=False))
+        connection.sql(
+            "FROM read_json_auto($files, format='newline_delimited', hive_partitioning=true)",
+            params={"files": paths},
+        ).create_view("clinsense")
+        print("[DuckDB] SELECT patient_id, AVG(bpm) FROM clinsense GROUP BY patient_id")
+        connection.sql("SELECT patient_id, AVG(bpm) FROM clinsense GROUP BY patient_id").show()
+        total, patients, combined = connection.execute("""
+            SELECT COUNT(*), COUNT(DISTINCT patient_id),
+                   COUNT(*) FILTER (WHERE bpm > 120 AND spo2 < 92)
+            FROM clinsense
+        """).fetchone()
+        print(f"[DuckDB] {total} leituras | {patients} pacientes | {combined} leituras com BPM > 120 e SpO2 < 92")
 
-    # 2. Auditoria DynamoDB clinsense_quente (TTL = 24h)
-    quente_items = dynamodb.Table("clinsense_quente").scan().get("Items", [])
-    print(f"\n=== 2. DYNAMODB clinsense_quente (TTL 24h): {len(quente_items)} registros ===")
-    if quente_items:
-        sample = quente_items[0]
-        print(f"Amostra -> patient_id={sample['patient_id']} | BPM={sample['heart_rate']} | SpO2={sample['spo2']} | ttl={sample['ttl']}")
 
-    # 3. Auditoria DynamoDB clinsense_alertas (TTL = 30d)
-    alerta_items = dynamodb.Table("clinsense_alertas").scan().get("Items", [])
-    print(f"\n=== 3. DYNAMODB clinsense_alertas (TTL 30d): {len(alerta_items)} alertas gravados ===")
-    for item in alerta_items[:3]:
-        print(f"Alerta -> patient_id={item['patient_id']} | motivos={item['reasons']} | ttl={item['ttl']}")
+def read_items(table_name, patient_id=None):
+    table = dynamodb.Table(table_name)
+    if patient_id:
+        operation = table.query
+        options = {"KeyConditionExpression": Key("patient_id").eq(patient_id)}
+    else:
+        operation = table.scan
+        options = {}
+    while True:
+        page = operation(**options)
+        yield from page["Items"]
+        if "LastEvaluatedKey" not in page:
+            break
+        options["ExclusiveStartKey"] = page["LastEvaluatedKey"]
 
-    # 4. Auditoria SNS clinsense-alertas (via fila SQS inscrita)
-    q_url = sqs.get_queue_url(QueueName="clinsense-alertas-audit-queue")["QueueUrl"]
-    msgs = sqs.receive_message(QueueUrl=q_url, MaxNumberOfMessages=3).get("Messages", [])
-    print(f"\n=== 4. NOTIFICAÇÕES PUBLICADAS NO SNS 'clinsense-alertas' ({len(msgs)} amostras) ===")
-    for m in msgs:
-        body = json.loads(m["Body"])
-        print(f"SNS Subject: {body.get('Subject')} | Message: {body.get('Message')}")
+
+def run_audit(patient_id):
+    audit_s3()
+    hot = list(read_items("clinsense_quente"))
+    print(f"[DynamoDB] clinsense_quente (TTL 24h): {len(hot)} registros")
+    if hot:
+        sample = hot[0]
+        print("Amostra:", *(f"{field}={sample[field]}" for field in ("patient_id", "ts", "bpm", "spo2", "ttl")))
+
+    alerts = list(read_items("clinsense_alertas", patient_id))
+    label = f" | paciente={patient_id}" if patient_id else ""
+    print(f"[DynamoDB] clinsense_alertas (TTL 30 dias): {len(alerts)} alertas{label}")
+    combined = [item for item in alerts if item["bpm"] > 120 and item["spo2"] < 92]
+    for item in (combined or alerts)[:3]:
+        print(f"Alerta -> patient_id={item['patient_id']} | ts={item['ts']} | motivos={item['reasons']} | ttl={item['ttl']}")
+
+    queue_url = sqs.get_queue_url(QueueName="clinsense-alertas-audit-queue")["QueueUrl"]
+    messages = sqs.receive_message(QueueUrl=queue_url, MaxNumberOfMessages=10, VisibilityTimeout=0)
+    envelopes = [json.loads(item["Body"]) for item in messages.get("Messages", [])]
+    preferred = [envelope for envelope in envelopes if envelope.get("Subject") == f"ClinSense Alerta - {patient_id}"]
+    print(f"[SNS/SQS] clinsense-alertas: {len(envelopes)} notificações na amostra")
+    for envelope in (preferred or envelopes)[:3]:
+        print(f"{envelope['Subject']} | {envelope['Message']}")
+    if patient_id and not combined:
+        raise SystemExit(f"Nenhum alerta com BPM > 120 e SpO2 < 92 para {patient_id}.")
+
 
 if __name__ == "__main__":
-    run_audit()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--patient-id", help="Confirma alerta simultâneo para este paciente")
+    args = parser.parse_args()
+    run_audit(args.patient_id)

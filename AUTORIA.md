@@ -1,9 +1,3 @@
-# Autoria
-
-| Nome | Contribuições | Commits |
-| --- | --- | --- |
-| | | |
-
 ## Uso de IA
 
 | Ferramenta | Para que foi usada | Arquivos/trechos afetados |

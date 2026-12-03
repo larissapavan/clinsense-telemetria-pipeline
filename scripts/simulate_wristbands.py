@@ -1,73 +1,75 @@
+import argparse
 import json
 import random
 import ssl
 import time
 from datetime import datetime, timezone
+
 import paho.mqtt.client as mqtt
 
-BROKER = "127.0.0.1"
-PORT = 8883
+INTERVAL = 5
+ANOMALY_START = 120
+ANOMALY_END = 300
 
-CA_CERT = "certs/ca.crt"
-SHARED_CERT = "certs/shared-device.crt"
-SHARED_KEY = "certs/shared-device.key"
 
-patient_ids = [f"P{i:03d}" for i in range(1, 40)] + ["P991"]
-
-def generate_reading(pid: str) -> dict:
-    is_anomaly = False
-    if pid == "P991":
-        is_anomaly = True
-        hr = random.randint(132, 165)
+def generate_reading(patient_id, is_anomaly):
+    if is_anomaly:
+        bpm = random.randint(121, 165)
         spo2 = round(random.uniform(86.0, 91.5), 1)
-        temp = round(random.uniform(37.6, 38.4), 1)
-        steps = random.randint(0, 5)
     else:
-        hr = random.randint(62, 95)
-        spo2 = round(random.uniform(95.0, 99.5), 1)
-        temp = round(random.uniform(36.1, 37.1), 1)
-        steps = random.randint(0, 45)
-
+        bpm = round(random.gauss(75, 8))
+        spo2 = round(min(100.0, max(90.0, random.gauss(97, 2))), 1)
     return {
-        "patient_id": pid,
-        "device_model": "ClinSense-ESP32S3-v2",
-        "auth_cert_cn": "clinsense-esp32-shared-cert",
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "heart_rate": hr,
+        "patient_id": patient_id,
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "bpm": bpm,
         "spo2": spo2,
-        "skin_temp_c": temp,
-        "steps_min": steps,
-        "anomaly": is_anomaly,
     }
 
-if __name__ == "__main__":
-    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="clinsense-esp32-fleet-tls")
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--ra-lider", required=True, help="Três últimos dígitos do RA do líder")
+    parser.add_argument("--duration", type=int, default=360, help="Duração em segundos")
+    args = parser.parse_args()
+    if len(args.ra_lider) != 3 or not args.ra_lider.isascii() or not args.ra_lider.isdecimal():
+        parser.error("--ra-lider requer exatamente três dígitos")
+    if args.duration <= 0:
+        parser.error("--duration deve ser positiva")
+
+    target = f"P{args.ra_lider}"
+    patient_ids = [f"P{i:03d}" for i in range(1, 11) if f"P{i:03d}" != target][:9] + [target]
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
     client.tls_set(
-        ca_certs=CA_CERT,
-        certfile=SHARED_CERT,
-        keyfile=SHARED_KEY,
+        ca_certs="certs/ca.crt",
+        certfile="certs/shared-device.crt",
+        keyfile="certs/shared-device.key",
         tls_version=ssl.PROTOCOL_TLS_CLIENT,
     )
-
-    print(f"[MQTTS - B.b] Conectando via TLS na porta {PORT} com certificado compartilhado ({SHARED_CERT})...")
-    client.connect(BROKER, PORT, 60)
+    client.connect("127.0.0.1", 8883, 60)
     client.loop_start()
-
+    print(f"[MQTTS] 10 pulseiras | alvo={target} | duração={args.duration}s", flush=True)
+    start = time.monotonic()
     try:
-        for cycle in range(1, 4):
-            enviadas = 0
-            for pid in patient_ids:
-                data = generate_reading(pid)
-                topic = f"clinsense/telemetry/{pid}"
-                info = client.publish(topic, json.dumps(data), qos=1)
+        for elapsed in range(0, args.duration, INTERVAL):
+            time.sleep(max(0, start + elapsed - time.monotonic()))
+            in_window = ANOMALY_START <= elapsed < ANOMALY_END
+            sent = []
+            for patient_id in patient_ids:
+                payload = generate_reading(patient_id, patient_id == target and in_window)
+                topic = f"clinsense/pacientes/{patient_id}/telemetria"
+                sent.append(client.publish(topic, json.dumps(payload), qos=1))
+            for info in sent:
                 info.wait_for_publish(timeout=5)
-                if info.rc == mqtt.MQTT_ERR_SUCCESS and info.is_published():
-                    enviadas += 1
-                else:
-                    print(f"[ERRO] Falha ao confirmar paciente {pid} (rc={info.rc})")
-            print(f"[MQTTS - B.b] Ciclo {cycle}/3 publicado via TLS ({enviadas} leituras confirmadas)")
-            time.sleep(2)
+                if not info.is_published():
+                    raise RuntimeError("Leitura sem confirmação MQTT")
+            mode = "anomalia" if in_window else "normal"
+            print(f"[MQTTS] t={elapsed:03d}s | {len(sent)} leituras confirmadas | {target}: {mode}", flush=True)
+        time.sleep(max(0, start + args.duration - time.monotonic()))
     finally:
-        client.loop_stop()
         client.disconnect()
-        print("[MQTTS - B.b] Transmissão TLS concluída.")
+        client.loop_stop()
+
+
+if __name__ == "__main__":
+    main()

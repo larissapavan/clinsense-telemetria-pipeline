@@ -21,6 +21,7 @@ provider "aws" {
     dynamodb = "http://127.0.0.1:4566"
     sns      = "http://127.0.0.1:4566"
     iam      = "http://127.0.0.1:4566"
+    sts      = "http://127.0.0.1:4566"
   }
 }
 
@@ -33,7 +34,7 @@ resource "aws_dynamodb_table" "quente" {
   name         = "clinsense_tf_quente"
   billing_mode = "PAY_PER_REQUEST"
   hash_key     = "patient_id"
-  range_key    = "timestamp"
+  range_key    = "ts"
 
   attribute {
     name = "patient_id"
@@ -41,7 +42,29 @@ resource "aws_dynamodb_table" "quente" {
   }
 
   attribute {
-    name = "timestamp"
+    name = "ts"
+    type = "S"
+  }
+
+  ttl {
+    attribute_name = "ttl"
+    enabled        = true
+  }
+}
+
+resource "aws_dynamodb_table" "alertas" {
+  name         = "clinsense_tf_alertas"
+  billing_mode = "PAY_PER_REQUEST"
+  hash_key     = "patient_id"
+  range_key    = "ts"
+
+  attribute {
+    name = "patient_id"
+    type = "S"
+  }
+
+  attribute {
+    name = "ts"
     type = "S"
   }
 

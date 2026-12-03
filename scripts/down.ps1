@@ -1,9 +1,14 @@
-Write-Host "[ClinSense] Derrubando contêineres, redes e volumes órfãos..." -ForegroundColor Cyan
-docker compose down -v --remove-orphans
-docker volume prune -f
-
-Write-Host "`n=== Verificação: docker ps ===" -ForegroundColor Green
-docker ps
-
-Write-Host "`n=== Verificação: docker volume ls ===" -ForegroundColor Green
-docker volume ls
+$ErrorActionPreference = 'Stop'
+Push-Location (Join-Path $PSScriptRoot '..')
+try {
+    docker compose down -v --remove-orphans
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Write-Host '=== Verificação: docker ps ==='
+    docker ps
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Write-Host '=== Verificação: docker volume ls ==='
+    docker volume ls
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} finally {
+    Pop-Location
+}

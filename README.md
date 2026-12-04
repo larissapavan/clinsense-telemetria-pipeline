@@ -1,183 +1,133 @@
-# ClinSense Fisio Center — Plataforma IoT & Big Data de Telemonitoramento
+# ClinSense Fisio Center
 
-Plataforma de telemonitoramento biomédico contínuo para **40 pacientes crônicos** (pulseiras vestíveis ESP32-S3), construída sobre arquitetura orientada a eventos com ingestão segura **MQTTS (mTLS X.509)** e processamento paralelo em camadas quente e fria (**Caminho B**: Eclipse Mosquitto + LocalStack 3.8 + Terraform + DuckDB).
+Simulamos dez pulseiras de monitoramento e acompanhamos o caminho de cada leitura, do recebimento pelo Mosquitto até a consulta no DuckDB ou o disparo de um alerta.
 
----
+## Por que escolhemos o Caminho B
 
-## 1. Visão Geral da Arquitetura (Caminho B)
+LocalStack rodando em Docker local. Sem cartão, sem conta cloud. Assim conseguimos rodar a mesma demonstração em qualquer máquina com o ambiente preparado, sem pagar por serviços de nuvem.
 
-A solução adota o padrão **Arquitetura Lambda** em execução local containerizada (sem custo de nuvem e sem dependência de MinIO ou clusters Kafka/Spark), dividindo o fluxo de telemetria em duas pipelines paralelas após a recepção segura no *broker* MQTT:
+## Como as leituras passam pelo sistema
 
 ```text
-[40 Pulseiras ESP32-S3]
-         │
-         ▼  MQTTS / mTLS (Porta 8883 - X.509 Client Cert)
-┌─────────────────────────┐
-│   Eclipse Mosquitto     │
-│  (clinsense-mosquitto)  │
-└────────┬────────────────┘
-         │  MQTT Interno (Porta 1883)
-         ▼
-┌─────────────────────────┐
-│  MQTT Parallel Bridge   │  (ThreadPoolExecutor - 16 workers)
-└───┬─────────────────┬───┘
-    │                 │
-    │ Pipeline 1      │ Pipeline 2
-    │ (Camada Fria)   │ (Camada Quente & Alerta)
-    ▼                 ▼
-[Data Firehose]   [AWS Lambda: clinsense-detector]
-    │                 ├──► [DynamoDB: clinsense_quente] (TTL 24h)
-    ▼                 └──► Se BPM > 120, BPM < 50 ou SpO2 < 92%:
-[S3: clinsense-raw-lake]       ├──► [SNS: clinsense-alertas] ──► [SQS Audit]
-(JSON cru particionado         └──► [DynamoDB: clinsense_alertas] (TTL 30d)
- year/month/day/hour)
-    │
-    ▼
-[DuckDB SQL] ──► Auditoria Analítica Zero-ETL (audit_bc_analytics.py)
+10 pulseiras → Mosquitto (8883, mTLS) → bridge (1883, usuário e senha)
+                                          ├─ Firehose → S3 clinsense-raw-lake → DuckDB
+                                          └─ Lambda → DynamoDB clinsense_quente (TTL 24h)
+                                                  └─ alerta → DynamoDB clinsense_alertas (TTL 30 dias)
+                                                            → SNS clinsense-alertas → SQS de auditoria
 ```
 
-### Componentes Principais
+O Compose publica as portas 1883, 8883 e 4566 apenas em `127.0.0.1`. As pulseiras enviam uma leitura a cada cinco segundos pelo tópico `clinsense/pacientes/{patient_id}/telemetria`. O horário da leitura vem em UTC.
 
-| Camada | Tecnologia / Serviço | Papel na Arquitetura |
-| :--- | :--- | :--- |
-| **Borda & Segurança** | Eclipse Mosquitto 2.0 + X.509 mTLS | Autentica dispositivos na porta `8883` exigindo certificado cliente assinado pela CA raiz (`ClinSense-Root-CA`) e expõe listener interno na porta `1883`. |
-| **Ingestão Paralela** | Python (`paho-mqtt` + `boto3`) | Consome `clinsense/telemetry/#` e despacha simultaneamente cada leitura para o Firehose (camada fria) e para a Lambda (camada quente). |
-| **Camada Quente & Alertas** | AWS Lambda + DynamoDB + SNS/SQS | Persiste leituras em `clinsense_quente` (TTL 24h) e avalia regras clínicas ($BPM > 120$, $BPM < 50$ ou $SpO_2 < 92\%$), disparando alertas no SNS `clinsense-alertas` e gravando em `clinsense_alertas` (TTL 30 dias). |
-| **Camada Fria (Data Lake)** | Amazon Data Firehose + Amazon S3 | Grava registros em JSON cru (NDJSON) no bucket `clinsense-raw-lake` com particionamento temporal (`year/month/day/hour`) e *buffer* de 1 MB ou 5 segundos. |
-| **Analytics & Auditoria** | DuckDB | Executa consultas SQL diretamente sobre os objetos JSON particionados do S3 (`read_json_auto(..., hive_partitioning=true)`), sem necessidade de jobs ETL intermediários para Parquet. |
-| **Infraestrutura como Código** | Terraform (`terraform/main.tf`) | Provisiona declarativamente no LocalStack recursos auditáveis (`clinsense-tf-raw-lake`, `clinsense_tf_quente` com TTL e `clinsense-tf-alertas`). |
-
----
-
-## 2. Estrutura do Repositório
-
+```json
+{"patient_id":"P001","ts":"2026-12-03T12:00:00+00:00","bpm":75,"spo2":97.0}
 ```
-clinsense-iot-bigdata/
-├── certs/                         # Certificados e chaves X.509 gerados localmente (CA, Broker e Frota)
-│   ├── ca.crt / ca.key            # Autoridade Certificadora raiz (ClinSense-Root-CA)
-│   ├── broker.crt / broker.key    # Certificado TLS do broker Mosquitto (SAN localhost / 127.0.0.1)
-│   └── shared-device.crt / .key   # Certificado X.509 compartilhado pelas 40 pulseiras ESP32-S3
-├── docs/
-│   └── ADR-001-pipeline.md        # Decisão arquitetural: Caminho B + JSON cru vs. Kafka + Parquet
-├── lambda/                        # Diretório auxiliar para artefatos e empacotamento Lambda
-├── mosquitto/
-│   └── mosquitto.conf             # Configuração dual-listener (1883 interno e 8883 mTLS obrigatório)
-├── scripts/
-│   ├── generate_certs.py          # Gera CA raiz, cert do broker (SAN localhost) e cert compartilhado da frota
-│   ├── setup_bc_pipeline.py       # Provisiona S3, DynamoDB (TTL), SNS, SQS, Firehose e Lambda no LocalStack
-│   ├── mqtt_parallel_bridge.py    # Bridge multithread que alimenta Firehose e Lambda em paralelo
-│   ├── lambda_detector.py         # Função Lambda de ingestão quente e detecção de anomalias clínicas
-│   ├── simulate_wristbands.py     # Simulador MQTTS (porta 8883) de 40 pulseiras (3 ciclos = 120 leituras)
-│   ├── audit_bc_analytics.py      # Auditoria end-to-end: DuckDB no S3 + scans no DynamoDB + fila SQS/SNS
-│   ├── down.ps1                   # Encerramento e limpeza completa de contêineres/volumes (Windows)
-│   └── down.sh                    # Encerramento e limpeza completa de contêineres/volumes (Linux/macOS)
-├── terraform/
-│   └── main.tf                    # IaC declarativa para LocalStack (S3, DynamoDB com TTL e SNS)
-├── docker-compose.yml             # Orquestração do Eclipse Mosquitto 2.0 e LocalStack 3.8
-├── .env.example                   # Modelo de variáveis de ambiente locais
-├── .gitignore                     # Exclusão de chaves (*.key), .venv e arquivos de estado do Terraform
-└── README.md                      # Documentação principal do projeto
----
-```
-## 3. Pré-requisitos e Preparação (Windows PowerShell)
 
-Certifique-se de ter **Docker Desktop** em execução, **Python 3.11+** e **Terraform** instalados.
+A simulação completa dura seis minutos e gera 720 leituras, 72 por pulseira. O paciente do grupo recebe um identificador formado pela letra `P` e pelos três últimos dígitos do RA do líder. Aos 120 segundos, as leituras desse paciente passam a combinar BPM acima de 120 com SpO2 abaixo de 92. Aos 300 segundos, ele volta a seguir as mesmas distribuições das outras pulseiras.
 
-1. **Liberar execução de scripts locais no PowerShell (necessário para `.venv` e `down.ps1`):**
+Nas leituras de rotina, o BPM tem média 75 e desvio padrão 8. A SpO2 é sorteada com média 97 e desvio padrão 2 e limitada a 90–100%. Como os valores são sorteados, uma leitura de rotina também pode acionar um alerta isolado.
 
-   ```powershell
-   Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
-   
+A Lambda gera um alerta se o BPM passar do limite configurado, cair abaixo de 50 ou se a SpO2 cair abaixo de 92. O limite superior padrão é 120. As duas tabelas do DynamoDB guardam cada registro pela combinação de `patient_id` e `ts`. As leituras expiram em 24 horas e os alertas, em 30 dias.
 
-2. **Criar/ativar o ambiente virtual e instalar as dependências Python:**
-   ```powershell
-   if (-not (Test-Path .\.venv)) { python -m venv .venv }
-   .\.venv\Scripts\Activate.ps1
-   pip install cryptography boto3 paho-mqtt duckdb pandas
-   ```
+## Onde estão os arquivos
 
-3. **Instalar o Terraform (caso ainda não esteja instalado no sistema):**
-   ```powershell
-   if (-not (Get-Command terraform -ErrorAction SilentlyContinue)) {
-       winget install -e --id Hashicorp.Terraform
-       $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
-   }
-   terraform -version
-   ```
+- `docker-compose.yml` sobe o Mosquitto e o LocalStack 3.8. Os listeners do broker ficam em `mosquitto/mosquitto.conf`.
+- `scripts/` reúne os comandos de subida e encerramento, a geração dos certificados, o provisionamento, a bridge, o simulador, o detector e a auditoria.
+- `.env.example` é o modelo para o `.env` local. Os certificados e as chaves são gerados em `certs/`.
+- `terraform/main.tf` cria os recursos da demonstração de infraestrutura, com nomes próprios e as mesmas chaves e configurações de TTL das tabelas do pipeline.
+- O [ADR-001](docs/ADR-001-pipeline.md) registra a decisão técnica, e o [AUTORIA.md](AUTORIA.md) reúne as contribuições do grupo e o registro de uso de IA.
 
----
+## Execução em PowerShell
 
-## 4. Guia de Execução Passo a Passo
+Na raiz do projeto, abra o PowerShell com o Docker Desktop em execução no modo de contêineres Linux. Você também precisa do Compose v2, Python 3.11 ou mais recente, OpenSSL no PATH e Terraform. Crie o ambiente virtual uma vez e ative-o nos terminais que usar.
 
-### Etapa 1 — Gerar os Certificados mTLS X.509
 ```powershell
-New-Item -ItemType Directory -Force -Path certs | Out-Null
-python scripts/generate_certs.py
-```
-> Cria 6 arquivos em `certs/`: `ca.crt`, `ca.key`, `broker.crt`, `broker.key`, `shared-device.crt` e `shared-device.key`.
-
-### Etapa 2 — Subir Mosquitto e LocalStack 3.8
-```powershell
-docker compose up -d
-docker compose restart mosquitto
-Start-Sleep -Seconds 8
-docker ps
-```
-> Confirme que `clinsense-mosquitto` e `clinsense-localstack` estão com status `Up` e `(healthy)`.
-
-### Etapa 3 — Provisionar a Pipeline no LocalStack
-```powershell
-python scripts/setup_bc_pipeline.py
-```
-> Provisiona o bucket `clinsense-raw-lake`, as tabelas `clinsense_quente` (TTL 24h) e `clinsense_alertas` (TTL 30d), o tópico SNS `clinsense-alertas` inscrito na fila SQS de auditoria, o Firehose `clinsense-cold-firehose` e a Lambda `clinsense-detector`.
-
-### Etapa 4 — Iniciar a Bridge Paralela (Terminal 1)
-Mantenha este terminal aberto durante a ingestão:
-```powershell
-python scripts/mqtt_parallel_bridge.py
-```
-
-### Etapa 5 — Simular a Frota de 40 Pulseiras via MQTTS (Terminal 2)
-Abra um segundo terminal PowerShell na raiz do projeto, ative o `.venv` e execute o simulador:
-```powershell
+python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python scripts/simulate_wristbands.py
+python -m pip install cryptography boto3 'paho-mqtt>=2' duckdb
+openssl version
 ```
-> Envia 3 ciclos de 40 leituras (120 mensagens no total) via TLS na porta `8883`. O paciente `P991` simula taquicardia e hipoxemia, disparando 3 alertas imediatos no Terminal 1. **Aguarde 6 segundos** após o término para o *flush* do Firehose no S3.
 
-### Etapa 6 — Executar Auditoria Analítica (DuckDB + DynamoDB + SNS)
-No **Terminal 2**:
+1. Suba os serviços e confira o status. O script espera o Mosquitto e o LocalStack responderem antes de preparar o pipeline. Ele gera os certificados se as chaves estiverem ausentes e cria o `.env` se o arquivo ainda não existir. A segunda chamada serve para conferir que você pode rodar o script de novo.
+
+   ```powershell
+   .\scripts\up.ps1
+   .\scripts\up.ps1
+   docker compose ps
+   ```
+
+2. Inicie a bridge em outro terminal com o ambiente virtual ativo e espere a mensagem de inscrição.
+
+   ```powershell
+   python -u scripts/mqtt_parallel_bridge.py
+   ```
+
+3. No primeiro terminal, digite apenas os três últimos dígitos do RA do líder. Rode a simulação completa.
+
+   ```powershell
+   $ra = Read-Host 'Três últimos dígitos do RA do líder'
+   python -u scripts/simulate_wristbands.py --ra-lider $ra
+   ```
+
+   Use `--duration 130` para um ensaio que alcança os dois primeiros ciclos anômalos. Para comprovar a janela de três minutos inteira, use os 360 s padrão.
+
+4. Quando a bridge terminar de processar as mensagens, rode a auditoria. Se ainda faltarem leituras no S3, espere a última entrega do Firehose e rode o comando de novo.
+
+   ```powershell
+   python scripts/audit_bc_analytics.py --patient-id ("P" + $ra)
+   ```
+
+   O script baixa os arquivos NDJSON do S3 para uma pasta temporária. O DuckDB lê as partições Hive, monta a view `clinsense` e roda `SELECT patient_id, AVG(bpm) FROM clinsense GROUP BY patient_id`. A opção `--patient-id` consulta os alertas desse paciente e exige pelo menos uma leitura com BPM > 120 e SpO2 < 92.
+
+5. Com o LocalStack ainda ligado, crie os recursos de demonstração do Terraform.
+
+   ```powershell
+   terraform -chdir=terraform init
+   terraform -chdir=terraform apply -auto-approve
+   ```
+
+6. Encerre a bridge com Ctrl+C e derrube o projeto. Se o Docker Desktop estiver dedicado à demonstração, as duas listagens finais terão só o cabeçalho.
+
+   ```powershell
+   .\scripts\down.ps1
+   ```
+
+No Bash, use `source .venv/bin/activate`, `./scripts/up.sh` e `./scripts/down.sh`. Os comandos Python e Terraform usam os mesmos argumentos.
+
+Se você estiver migrando da versão anterior, confira o `.env.example` e acrescente as variáveis de MQTT ao seu `.env` com credenciais próprias. Se precisar guardar dados das tabelas antigas, exporte-os antes de reiniciar a instância local. O DynamoDB define a chave de ordenação quando a tabela é criada.
+
+## Como mostrar a troca de limiar no vídeo
+
+Deixe o ambiente rodando antes de gravar. No exemplo, enviamos uma leitura sintética com BPM 105 e SpO2 97 direto para a Lambda. Com o limite em 120, ela devolve `OK`. Depois de baixar o limite para 100, a mesma combinação de BPM e SpO2 devolve `ALERT_TRIGGERED`.
+
 ```powershell
-python scripts/audit_bc_analytics.py
-```
-> Valida os 120 registros no Data Lake S3 via SQL no **DuckDB**, os 120 itens com TTL em `clinsense_quente`, os 3 alertas críticos de `P991` em `clinsense_alertas` e as notificações publicadas no SNS.
+$probe = @'
+import json
+from datetime import datetime, timezone
+from scripts.setup_bc_pipeline import awslambda
 
-### Etapa 7 — Validar Infraestrutura como Código (Terraform)
-No **Terminal 2**, entre na pasta `terraform/`, aplique os recursos e retorne à raiz:
-```powershell
-cd .\terraform
-terraform init
-terraform plan
-terraform apply -auto-approve
-cd ..
-```
-
-### Etapa 8 — Encerramento e Limpeza Total
-Encerre a Bridge no **Terminal 1** (`Ctrl + C`) e execute no **Terminal 2**:
-```powershell
-.\scripts\down.ps1
+event = {"patient_id": "P000", "ts": datetime.now(timezone.utc).isoformat(),
+         "bpm": 105, "spo2": 97}
+result = awslambda.invoke(FunctionName="clinsense-detector", Payload=json.dumps(event).encode())
+print(result["Payload"].read().decode())
+if "FunctionError" in result:
+    raise SystemExit(1)
+'@
+python scripts/setup_bc_pipeline.py --detector-only --bpm-high-threshold 120
+$probe | python -
+python scripts/setup_bc_pipeline.py --detector-only --bpm-high-threshold 100
+$probe | python -
 ```
 
----
+Para restaurar o limite, rode novamente o comando com `--bpm-high-threshold 120`. Você também pode definir `$env:BPM_HIGH_THRESHOLD = '100'` antes de subir o ambiente. Sem um valor explícito, o script mantém o limite já configurado ou usa 120 na primeira subida.
 
-## 5. Decisões Arquiteturais e Governança
+## Desvios da especificação e justificativa
 
-### Log Imutável para Replay (Arquitetura Lambda vs. Kappa)
-Em nossa arquitetura **Lambda**, o **object store S3 (`clinsense-raw-lake`)** alimentado pelo Firehose em JSON cru particionado desempenha o papel de **log imutável e fonte da verdade (*source of truth*)** para reprocessamento (*replay*) histórico. Caso a regra clínica do detector mude amanhã e exija recalcular os últimos 6 meses de telemetria, basta executar um job batch/DuckDB diretamente sobre os objetos imutáveis do S3.
+Usamos o S3 do LocalStack em vez do MinIO porque o Firehose já entrega os arquivos nesse serviço. O script de auditoria baixa os objetos pela API S3, e o DuckDB lê os arquivos localmente. Assim há um serviço a menos para instalar e configurar.
 
-O **DynamoDB Streams sozinho não atende a esse cenário** porque retém alterações por no máximo **24 horas** (além de a tabela `clinsense_quente` expirar registros via TTL em 24h), inviabilizando qualquer *replay* de longo prazo que uma arquitetura Kappa pura exigiria de um log distribuído com retenção estendida.
+Na porta 8883, o Mosquitto usa mTLS com certificados X.509 emitidos pela CA local. O simulador verifica a identidade do broker e apresenta o certificado da frota. A bridge se conecta pela porta 1883, em loopback, com usuário e senha gerados na subida. O certificado é compartilhado pelas pulseiras simuladas, então autentica a frota como um todo. Para a demonstração, usamos dados sintéticos, limitamos os campos ao necessário e definimos prazos de expiração. Essas escolhas e a criptografia em trânsito ajudam a reduzir a exposição de dados, em linha com a LGPD.
 
-### Resumo do ADR-001 (`docs/ADR-001-pipeline.md`)
-* **Eliminação de *Bill Shock* e Serviços sem *Always Free*:** Substitui Kinesis Data Streams (cobrado por *shard-hour*), Amazon Timestream e clusters Kafka/Spark por serviços *serverless* (`Firehose + S3 + Lambda + DynamoDB com TTL`) validados localmente no LocalStack 3.8.
-* **Prevenção de *Vendor Lock-in*:** O uso de MQTT padrão aberto (Eclipse Mosquitto com mTLS X.509) mantém o firmware das pulseiras ESP32-S3 desacoplado do provedor de nuvem (lição aprendida com a descontinuação do Google Cloud IoT Core em 2023).
-* **Conformidade LGPD (Art. 6º, 16 e 46):** Criptografia mTLS em trânsito, minimização e expiração automática de dados operacionais via TTL nativo no DynamoDB (24h para telemetria quente e 30 dias para histórico de alertas clínicos).
+## Log imutável para replay
+
+O Firehose grava as leituras no bucket `clinsense-raw-lake` em arquivos NDJSON, separados por ano, mês, dia e hora. Cada entrega acrescenta novos objetos. Enquanto os arquivos forem preservados, dá para voltar a um período da simulação e processar as mesmas leituras com o DuckDB.
+
+Esse histórico depende dos arquivos no S3. O DynamoDB Streams retém mudanças por até 24 horas, e os dados do ambiente local são descartados quando a pilha é derrubada.
